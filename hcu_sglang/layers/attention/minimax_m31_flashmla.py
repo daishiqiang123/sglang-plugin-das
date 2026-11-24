@@ -244,6 +244,36 @@ def pack_live_stage1_pages(table, seq_lens, block_size):
     )
 
 
+def try_rectangular_verify_indexer(q, cache, table, ends, *, group, init_blocks,
+                                   local_blocks, scales):
+    if (
+        os.getenv("M31_ALIGN_RECT_INDEXER") != "1"
+        or group != 8
+        or init_blocks != 0 or local_blocks != 1
+        or q.shape != (128, 4, 128)
+        or q.dtype != torch.float8_e4m3fn or cache.dtype != q.dtype
+        or not q.is_contiguous()
+        or table.shape[0] != 16 or table.dtype != torch.int32
+        or not table.is_contiguous()
+        or not all(value in (None, 1.0) for value in scales)
+    ):
+        return None
+    from sglang.srt.model_executor.runner_utils.capture_mode import get_capture_attention_variant
+
+    if get_capture_attention_variant() != "msa_stage1_cap_148608" or table.shape[1] < 1161:
+        return None
+
+    from m31_verify8_rectangular import make_plan, select
+
+    if not hasattr(table, "_rectangular_verify8"):
+        table._rectangular_verify8 = make_plan(table, 1161)
+    metadata, prefix = table._rectangular_verify8
+    return select(
+        q, _paged_index_k(cache, 128), ends, table,
+        _fp8_scale_tensor(1.0, q.device), metadata, prefix, 1161,
+    ).permute(1, 0, 2)
+
+
 def _run_flash_mla_indexer(
     *,
     q: torch.Tensor,
@@ -347,6 +377,16 @@ def _run_flash_mla_indexer(
         **stage1_kwargs,
         **({"max_kv_len": fixed_k_len} if live_segments is not None else {}),
     )
+    if (
+        os.getenv("M31_ALIGN_VERIFY_TOPK") == "1"
+        and phase == "verify"
+        and q.shape[0] == 128
+        and init_blocks == 0 and local_blocks == 1
+        and score.is_contiguous()
+    ):
+        from m31_msa_memory_order import select_live_scores
+
+        return select_live_scores(score, k_end_i32, max_pages).permute(1, 0, 2)
     _force_local_pages(score, k_end_i32, block_size, local_blocks)
     # Stage-2 can force common prefix pages directly.  Local pages are
     # query-dependent and were marked above.

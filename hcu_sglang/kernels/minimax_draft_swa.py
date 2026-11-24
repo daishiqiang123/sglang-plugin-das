@@ -12,6 +12,8 @@ score(h,i,t) = q_nope[i,h] · c_KV[t]  +  q_pe[i,h] · k_pe[t]      # 512 dot + 
 out(h,i)     = Σ_t softmax_t · c_KV[t]                            # V = c_KV
 """
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -490,6 +492,9 @@ class VerifyMLA:
         self.block_h = block_h
         self.block_n = block_n
         self.num_warps = num_warps
+        self.prefix_launch_kwargs = dict(_AMD_LAUNCH_KWARGS)
+        if os.getenv("M31_ALIGN_DRAFT_SWA_WAVES1") == "1" and "waves_per_eu" in self.prefix_launch_kwargs:
+            self.prefix_launch_kwargs["waves_per_eu"] = 1
         self.n_head_blocks = triton.cdiv(h_q, block_h)
         self._alloc(max_bs)
 
@@ -583,7 +588,7 @@ class VerifyMLA:
             PRESERVE_Q_PRECISION=True,
             num_warps=self.num_warps,
             num_stages=1,
-            **_AMD_LAUNCH_KWARGS,
+            **self.prefix_launch_kwargs,
         )
 
     def _run_combine_kernel(

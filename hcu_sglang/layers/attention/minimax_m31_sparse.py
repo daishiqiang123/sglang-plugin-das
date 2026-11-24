@@ -206,6 +206,55 @@ def _decode_plan(p, *, reuse):
     return plan
 
 
+_attention_output_quant = ContextVar("m31_attention_output_quant", default=None)
+
+
+def _forward_core_output_quant(original, attn, intermediate_state):
+    if (
+        os.getenv("M31_ALIGN_ATTN_OUT_INT8") != "1"
+        or not attn.is_sparse_attention_layer
+        or not attn.disable_index_value
+        or not intermediate_state[2][-1].forward_mode.is_target_verify()
+    ):
+        return original(attn, intermediate_state)
+    from hcu_sglang.layers.quantization.slimquant_w4a8 import SlimQuantW4A8Int8LinearMethod
+
+    layer = attn.o_proj
+    if not isinstance(layer.quant_method, SlimQuantW4A8Int8LinearMethod):
+        return original(attn, intermediate_state)
+    state = [layer, None, None]
+    token = _attention_output_quant.set(state)
+    try:
+        output = original(attn, intermediate_state)
+        if state[1] is not None:
+            raise RuntimeError("MiniMax fused attention output was not consumed by o_proj")
+        return output
+    finally:
+        _attention_output_quant.reset(token)
+
+
+def wants_attention_output_int8():
+    return _attention_output_quant.get() is not None
+
+
+def publish_attention_output_int8(output, scales):
+    state = _attention_output_quant.get()
+    state[1] = output
+    state[2] = scales
+
+
+def consume_attention_output_int8(layer, x):
+    state = _attention_output_quant.get()
+    if state is None or state[0] is not layer or state[1] is None:
+        return None
+    tensor, scales = state[1:]
+    if tensor.data_ptr() != x.data_ptr() or tensor.dtype != torch.int8:
+        raise RuntimeError("MiniMax o_proj must consume the Stage3 INT8 view")
+    state[1] = None
+    state[2] = None
+    return x, scales
+
+
 def _decode(original, *args, **kwargs):
     from hcu_sglang.models.minimax_m31_hisparse import verify_context
 
@@ -223,15 +272,20 @@ def _decode(original, *args, **kwargs):
     slots, table = plan.slots, plan.table
     topk = p["cached_topk_idx"]
     if topk is None:
-        if not hasattr(table, "_live_stage1"):
-            native.pack_live_stage1_pages(table, plan.k_end.reshape(-1, group)[:, -1], 128)
         idx_k = p["idx_k_cache"].view(-1, 1, 128)
         idx_q = _query(p["idx_q"], idx_k, p["idx_q_scale"])
-        topk = native.flash_mla_sparse_decode_indexer(
-            idx_q, idx_k, table, plan.k_end, 128, 16, p["init_blocks"], p["local_blocks"],
-            verify_group_size=group, is_verify=group > 1,
-            index_scales=(p["idx_q_scale"], p["idx_k_scale"]),
+        scales = (p["idx_q_scale"], p["idx_k_scale"])
+        topk = native.try_rectangular_verify_indexer(
+            idx_q, idx_k, table, plan.k_end, group=group, init_blocks=p["init_blocks"],
+            local_blocks=p["local_blocks"], scales=scales,
         )
+        if topk is None:
+            if not hasattr(table, "_live_stage1"):
+                native.pack_live_stage1_pages(table, plan.k_end.reshape(-1, group)[:, -1], 128)
+            topk = native.flash_mla_sparse_decode_indexer(
+                idx_q, idx_k, table, plan.k_end, 128, 16, p["init_blocks"], p["local_blocks"],
+                verify_group_size=group, is_verify=group > 1, index_scales=scales,
+            )
         if p["topk_out"] is not None:
             p["topk_out"].copy_(topk)
     k, v = p["k_cache"].view(-1, 4, 128), p["v_cache"].view(-1, 4, 128)
@@ -248,6 +302,17 @@ def _decode(original, *args, **kwargs):
     verify, layer_id = context
     if group != verify.width:
         raise ValueError("MiniMax HiSparse requires DSpark verify8")
+
+    if group == 8 and verify.query_chunk_size == 8 and (
+        p["sm_scale"] in (None, 128**-0.5)
+        and all(p[key] in (None, 1.0) for key in ("q_scale", "k_scale", "v_scale"))
+    ):
+        compact = verify.decode_compact(
+            slots.to(torch.int64).contiguous(), layer_id, topk, plan.k_end,
+            q, k, v, native._fp8_scale_tensor(1.0, q.device),
+        )
+        if compact is not None:
+            return None, compact
 
     def hot_indices(selected, lengths):
         return verify.swap(slots.to(torch.int64), layer_id, selected, lengths.to(torch.int32))
@@ -306,6 +371,11 @@ def _restore_hip_verify(_result, backend, runner):
 def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
+    HookRegistry.register(
+        "sglang.srt.models.minimax_m3.MiniMaxM3Attention.forward_core",
+        _forward_core_output_quant,
+        HookType.AROUND,
+    )
     HookRegistry.register(
         "sglang.srt.models.minimax_m3.MiniMaxM3Model.forward",
         _model_forward,

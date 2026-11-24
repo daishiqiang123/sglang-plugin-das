@@ -2620,3 +2620,16 @@ HiSparse 共用 Decode 的 DeepEP receive overlap、Draft SWA split-KV 和长度
 - 本次整理对 Hook 入参、combined 元数据、空段、score 空间上限、side-stream 顺序及 symmetric-memory 回退做 CPU 契约检查。评审补测通过真实 Python 分发入口覆盖合批 segment 2、slot 复制及缓存复用、门控和分段回退。真实 HCU 数值与 RSC 的数据来自原实验版本。整理后的提交尚未复跑完整 HCU 服务。
 
 最终性能配方选固定 EPLB、split、packed FP8 CP KV 和 adapter 的请求广播压缩。两项插件试验都由独立开关控制。Adapter 压缩作用在 CPU 广播的私有载荷层。
+
+## 2026-11-24 MiniMax W4A8 HiSparse Decode BS128
+
+在 gfx938、SGLang 297e54fd105e、Adapter 44424a349adb 和 Torch 2.13 / DTK 26.10 / Python 3.12 上，整理 DP8/EP8、Fake PD、静态 DSpark Verify8 的 opt-in 优化。普通 Decode 和未匹配的 graph 形状继续走原调用路径。16 条本地请求对应 Verify M128。Routed GEMM 输入第 0 维的 16 表示每 rank 的本地专家数。
+
+- 联合 INT8 QKV 和 Index Q/K 投影，把逻辑 cache 槽位交给支持 int64 的 QK norm、RoPE 和 cache 写入扩展。Verify8 Stage1/2 从实时矩形页表和有效长度选 Top16。
+- HiSparse 的 HIP 增量页规划和换页复用已加载槽位，按缺页和新增范围补齐数据。紧凑 Stage3 在 O 投影支持时直接输出 INT8 和逐行 scale，其他匹配的 compact 路径可以使用 BF16。增量换页限定 Fake PD、head-wise 热池 30720 和本地 BS16。
+- Routed W4A8 G1/G2 复用老师的 masked GEMM，形状检查及 tile 和 persistent 参数在 plugin 实现。DeepEP 的每专家有效行数按原格式传入。共享专家使用保留 BF16 舍入的 SwiGLU 与 INT8 量化融合。
+- DSpark 将五层 Draft KV 投影合为一次，五层 SWA 路径复用窗口索引。未分片的 16 请求 × 7 位置 greedy Draft 可用融合 Markov，保留原并列规则和逐位置依赖。
+
+启动脚本启用这些选项。QK/cache、矩形 Verify8、Top16、compact Stage3 和 W4A8 G1/G2 暂由同 ABI 的独立扩展提供。插件自有的增量换页源码位于 [minimax_hisparse_delta](../hcu_sglang/kernels/csrc/minimax_hisparse_delta)。在 DTK 26.10 容器内复制该目录到构建目录，执行 `python3 setup.py build_ext --build-lib <输出目录>` 可生成 `m31_hisparse_delta_plan_swap`。动态库由部署环境提供。
+
+整理前的八卡实验使用固定布局、128 条各 147456 输入与 1024 输出、模拟接受长度 3.6。两轮 TPOT 24.11 / 24.37 ms、满载 5068 / 5119 tok/s、约四秒窗口峰值 5115 / 5146 tok/s。真实短提示 12/12 来自关闭 HiSparse 和模拟接受的对照。本次整理验证了脚本语法、产物导入、增量换页扩展构建及 masked GEMM 分发契约。220 项全量单测与基线的 80 项失败、4 项错误、19 项跳过逐项一致。新增的两项 masked GEMM 分发契约检查通过。整理后八卡性能和真实长上下文精度待复测。

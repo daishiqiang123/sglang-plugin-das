@@ -195,6 +195,22 @@ class MiniMaxHiSparseVerify:
 
         self.page_slots = self._allocate_page_slots(layers)
 
+        self.delta_tails = None
+        if (
+            os.environ.get("M31_ALIGN_COMPACT_PAGES") == "1"
+            and os.environ.get("M31_ALIGN_DELTA_SWAP") == "1"
+            and os.environ.get("M31_HISPARSE_FAKE_VALIDATE") == "1"
+            and self.headwise
+            and self.buffer_size == 30720
+            and self.page_slots is not None
+            and self.page_slots.shape[-1] <= 2048
+            and coordinator.req_to_device_buffer.size(1) == self.buffer_size + self.page_size
+        ):
+            self.delta_tails = torch.full(
+                (layers, coordinator.req_to_host_pool.size(0) * self.heads, 3),
+                -1, dtype=torch.int32, device=coordinator.device,
+            )
+
     def bind_host_commit_buffers(self) -> None:
         if not self.fused_commit:
             return
@@ -227,6 +243,9 @@ class MiniMaxHiSparseVerify:
 
     def reset(self, req_pool_idx: int) -> None:
         self.labels[:, req_pool_idx].fill_(-1)
+        if self.delta_tails is not None:
+            start = req_pool_idx * self.heads
+            self.delta_tails[:, start : start + self.heads].fill_(-1)
         if self.page_slots is not None:
             heads_per_request = self.heads if self.headwise else 1
             start = req_pool_idx * heads_per_request
@@ -298,6 +317,52 @@ class MiniMaxHiSparseVerify:
         c.mem_pool_device.full_to_hisparse_device_index_mapping.index_fill_(
             0, verify_locs, 0
         )
+
+    def decode_compact(self, reqs, layer_id, topk_idx, ends, q, k, v, scale):
+        if self.delta_tails is None or reqs.numel() != 16 or k.shape[0] // 128 > 8192:
+            return None
+        if (
+            q.dtype != torch.float8_e4m3fn
+            or k.dtype != q.dtype or v.dtype != q.dtype
+            or k.shape != v.shape
+            or k.shape[0] % 128
+            or any(not x.is_contiguous() for x in (q, k, v))
+        ):
+            return None
+
+        from .minimax_m31_sparse import publish_attention_output_int8, wants_attention_output_int8
+
+        quantized = wants_attention_output_int8()
+        if quantized:
+            from m31_int8_attention.m31_fullpage_k2_corrected import decode
+        else:
+            from m31_fullpage_k2_corrected import decode
+        from m31_hisparse_delta_plan_swap import plan, swap
+
+        c = self.coordinator
+        layer = layer_id - c.mem_pool_device.start_layer
+        batch = reqs.numel()
+        work = torch.empty((batch * 4, 128), dtype=torch.int32, device=q.device)
+        src = torch.empty_like(work, dtype=torch.int64)
+        counts = torch.empty((batch * 4,), dtype=torch.int32, device=q.device)
+        spans = torch.empty((batch, 8, 4, 64), dtype=torch.int32, device=q.device)
+        ranges = torch.empty_like(work)
+        host_k, host_v = c.mem_pool_host.k_buffer[layer], c.mem_pool_host.v_buffer[layer]
+        plan(
+            reqs, c.num_real_reqs, topk_idx, ends, c.req_to_host_pool,
+            c.req_to_device_buffer, self.labels[layer], spans,
+            self.page_slots[layer], src, work, counts, src, work, counts,
+            ranges, self.delta_tails[layer], host_k, host_v, k, v, 0, 0, 0,
+        )
+        swap(src, work, counts, ranges, c.num_real_reqs, host_k, host_v, k, v)
+        result, scales = decode(
+            q.view(batch, 8, 64, 128), k.view(-1, 128, 4, 128),
+            v.view(-1, 128, 4, 128), spans, scale,
+        )
+        output = result.view(batch * 8, 64, 128)
+        if quantized:
+            publish_attention_output_int8(output, scales.view(batch * 8, 1))
+        return output
 
     def swap(
         self,

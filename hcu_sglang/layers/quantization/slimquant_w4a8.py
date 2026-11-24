@@ -337,8 +337,17 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
         silu_quant_args: Optional[list[torch.Tensor]] = None,
     ):
 
+        out_dtype = x.dtype
+        attention_quant = None
+        if x.dtype == torch.int8 and os.getenv("M31_ALIGN_ATTN_OUT_INT8") == "1":
+            from hcu_sglang.layers.attention.minimax_m31_sparse import consume_attention_output_int8
+
+            attention_quant = consume_attention_output_int8(layer, x)
+        if attention_quant is not None:
+            x_q, x_scale = attention_quant
+            out_dtype = torch.bfloat16
         # Explicit q/scale must not depend on an unrelated global RMS switch.
-        if input_quant_args is not None:
+        elif input_quant_args is not None:
             x_q, x_scale = input_quant_args
             if (x_q.dtype, x_scale.dtype) != (torch.int8, torch.float32):
                 raise ValueError("Expected INT8 input and FP32 per-token scale")
@@ -396,7 +405,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=out_dtype,
                 bias=bias,
                 best_config=best_config,
             )
@@ -407,7 +416,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=out_dtype,
                 bias=bias,
             )
         elif self.w8a8_strategy == 3:
@@ -416,7 +425,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=out_dtype,
                 bias=None,
             )
         else:
@@ -425,7 +434,7 @@ class SlimQuantW4A8Int8LinearMethod(LinearMethodBase):
                 layer.weight,
                 scale_a=x_scale,
                 scale_b=layer.weight_scale,
-                out_dtype=x.dtype,
+                out_dtype=out_dtype,
                 bias=bias,
             )
 

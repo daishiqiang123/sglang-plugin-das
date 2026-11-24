@@ -23,6 +23,48 @@ def _announce_decode():
     LOG.info("MiniMax Decode shared expert overlap active")
 
 
+@cache
+def _announce_shared_int8():
+    LOG.info("MiniMax BS128 shared expert uses exact SwiGLU INT8 fusion")
+
+
+def _project_down(shared, gate_up):
+    if os.getenv("M31_FOLLOW_SHARED_INT8") == "1" and gate_up.shape == (128, 6144):
+        from sglang.srt.distributed.device_communicators.pynccl_allocator import use_symmetric_memory
+        from sglang.srt.layers.dp_attention import is_allocation_symmetric
+        from sglang.srt.runtime_context import get_forward, get_parallel
+
+        down = shared.down_proj
+        if (
+            gate_up.dtype == torch.bfloat16
+            and gate_up.is_contiguous()
+            and shared.fuse_swiglu_oai_mxfp8
+            and shared.swiglu_alpha == 1.702
+            and shared.swiglu_limit == 7.0
+            and down.input_is_parallel
+            and down.parallel_group == "replicated"
+            and down.input_size_per_partition == 3072
+            and down.bias is None
+            and not (down.reduce_results or down.use_dp_attention_reduce or down.use_decode_attn_tp)
+            and getattr(down.quant_method, "supports_prequantized_input", False)
+            and not get_forward().sp_active
+        ):
+            from .minimax_m31_shared_int8 import quantize
+
+            q, scale = quantize(gate_up)
+            with use_symmetric_memory(get_parallel().tp_group, disabled=not is_allocation_symmetric()):
+                result = down.quant_method.apply(down, gate_up[:, :q.shape[1]], bias=None,
+                                                 input_quant_args=(q, scale))
+            _announce_shared_int8()
+            return result
+
+    x = shared._swiglu_oai_mxfp8(gate_up)
+    if x is None:
+        x = shared.act_fn(gate_up)
+    output, _ = shared.down_proj(x)
+    return output
+
+
 def _shared_in_receive_windows(moe, hidden_states, dispatcher):
     shared = moe.shared_experts
     low_latency = dispatcher._low_latency_dispatcher
@@ -34,10 +76,7 @@ def _shared_in_receive_windows(moe, hidden_states, dispatcher):
 
     def project_down(_dispatcher):
         nonlocal shared_output
-        x = shared._swiglu_oai_mxfp8(gate_up)
-        if x is None:
-            x = shared.act_fn(gate_up)
-        shared_output, _ = shared.down_proj(x)
+        shared_output = _project_down(shared, gate_up)
 
     topk = moe.topk(hidden_states, moe._compute_router_logits(hidden_states))
     recv_hook = low_latency.return_recv_hook

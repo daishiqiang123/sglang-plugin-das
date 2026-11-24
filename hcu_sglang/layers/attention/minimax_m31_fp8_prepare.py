@@ -117,7 +117,7 @@ def _prepare_buffers(attn, inputs, positions, batch):
     layer = attn.attn
     pool = sparse.kv_pool
     mapping = (
-        pool.full_to_hisparse_device_index_mapping
+        sparse.hisparse_coordinator.token_to_kv_pool_allocator.full_to_hisparse_device_index_mapping
         if getattr(pool, "_enable_hisparse", False)
         else None
     )
@@ -134,11 +134,51 @@ def _prepare_buffers(attn, inputs, positions, batch):
     return caches, mapping
 
 
-def _prepare(attn, inputs, positions, batch):
+def _prepare_native(attn, inputs, positions, batch, caches, mapping, packed):
+    if (
+        os.getenv("M31_ALIGN_NATIVE_QK") != "1"
+        or not batch.forward_mode.is_target_verify()
+        or inputs[0].shape[0] != 128
+        or mapping is None
+        or mapping.dtype != torch.int64
+        or attn.rotary_dim != 64
+        or not attn.rotary_emb.is_neox_style
+    ):
+        return None
+    from m31_qkv_followup import qk_cache
+
+    weights = [norm.weight for norm in (attn.q_norm, attn.k_norm, attn.index_q_norm, attn.index_k_norm)]
+    cos_sin = attn.rotary_emb.cos_sin_cache
+    if (
+        any(weight.dtype != torch.bfloat16 or weight.data_ptr() % 16 for weight in weights)
+        or cos_sin.dtype not in (torch.bfloat16, torch.float32)
+        or cos_sin.data_ptr() % 16
+        or cos_sin.shape[-1] != 64
+        or any(cache.data_ptr() % 16 for cache in caches)
+    ):
+        return None
+    if packed is None:
+        packed = torch.cat(inputs, dim=1)
+    elif packed.stride(1) != 1 or packed.stride(0) % 8 or packed.data_ptr() % 16:
+        return None
+    q, idx_q = qk_cache(
+        packed, weights, positions.to(torch.int64), cos_sin,
+        attn.q_norm.variance_epsilon, batch.out_cache_loc.to(torch.int64),
+        mapping, *caches, 16,
+    )
+    return q, inputs[1], idx_q, inputs[4]
+
+
+def _prepare(attn, inputs, positions, batch, packed=None):
     prepared = _prepare_buffers(attn, inputs, positions, batch)
     if prepared is None:
         return None
     caches, mapping = prepared
+
+    native_result = _prepare_native(attn, inputs, positions, batch, caches, mapping, packed)
+    if native_result is not None:
+        attn._mark_sparse_kv_cached_by_fusion(batch, attn.attn.layer_id)
+        return native_result
 
     from ...kernels.minimax_sparse_fp8_prepare import sparse_qk_index_gemma_rmsnorm_rope_cache
 
@@ -157,7 +197,7 @@ def _prepare(attn, inputs, positions, batch):
 def _prepare_packed(original, attn, packed_qkv, positions, forward_batch):
     if packed_qkv.ndim == 2 and packed_qkv.shape[1] == 9856 and attn.disable_index_value:
         q, k, v, idx_q, idx_k = packed_qkv.split((8192, 512, 512, 512, 128), dim=1)
-        result = _prepare(attn, (q, k, v, idx_q, idx_k), positions, forward_batch)
+        result = _prepare(attn, (q, k, v, idx_q, idx_k), positions, forward_batch, packed_qkv)
         if result is not None:
             q_out, k_out, idx_q_out, idx_k_out = result
             return q_out, k_out, v, idx_q_out, idx_k_out, None
@@ -192,8 +232,68 @@ def _use_lightop_prefill(attn, mode):
     )
 
 
+class _Int8JointQKV(torch.nn.Module):
+    def __init__(self, main, index):
+        super().__init__()
+        self.method = main.quant_method
+        with torch.no_grad():
+            weight = torch.cat((main.weight, index.weight), dim=0)
+            scale = torch.cat((main.weight_scale, index.weight_scale), dim=0)
+            main.weight.data = weight[:9216]
+            index.weight.data = weight[9216:]
+            main.weight_scale.data = scale[:9216]
+            index.weight_scale.data = scale[9216:]
+        self.register_buffer("weight", weight, persistent=False)
+        self.register_buffer("weight_scale", scale, persistent=False)
+
+    def forward(self, hidden_states):
+        return self.method.apply(self, hidden_states)
+
+
+def _build_joint_qkv(original, attn):
+    original(attn)
+    if (
+        os.getenv("M31_ALIGN_JOINT_INT8_QKV") != "1"
+        or not attn.is_sparse_attention_layer
+        or not attn.disable_index_value
+        or (attn.num_heads, attn.num_kv_heads, attn.num_idx_heads, attn.head_dim) != _HEAD_COUNTS
+        or attn._fused_qkv_index is not None
+        or hasattr(attn, "_m31_joint_int8_qkv")
+    ):
+        return
+    from hcu_sglang.layers.quantization.slimquant_w4a8 import SlimQuantW4A8Int8LinearMethod
+
+    main, index = attn.qkv_proj, attn.index_qkv_proj
+    if not all(
+        isinstance(module.quant_method, SlimQuantW4A8Int8LinearMethod)
+        and module.quant_method.w8a8_strategy == 3
+        and module.bias is None
+        and module.weight.shape == (width, 6144)
+        and module.weight.dtype == torch.int8
+        and module.weight_scale.shape == (width, 1)
+        and module.weight_scale.dtype == torch.float32
+        for module, width in ((main, 9216), (index, 640))
+    ):
+        return
+    attn._m31_joint_int8_qkv = _Int8JointQKV(main, index)
+
+
 def _prepare_unpacked(original, attn, positions, hidden_states, forward_batch):
     mode = forward_batch.forward_mode
+    joint = getattr(attn, "_m31_joint_int8_qkv", None)
+    if (
+        joint is not None
+        and mode.is_target_verify()
+        and hidden_states.shape == (128, 6144)
+        and _eligible_attention(attn, mode)
+        and _eligible_sparse_backend(attn, mode) is not None
+    ):
+        packed = joint(hidden_states)
+        parts = packed.split((8192, 512, 512, 512, 128), dim=1)
+        prepared = _prepare(attn, parts, positions, forward_batch, packed)
+        if prepared is not None:
+            q, k, index_q, index_k = prepared
+            return None, forward_batch, (q, k, parts[2], index_q, index_k, None, forward_batch)
     if _use_lightop_prefill(attn, mode) and attn._use_fused_qknorm_rope:
         combined_was_enabled = attn._combined_qknorm_ok
         attn._use_fused_qknorm_rope = attn._combined_qknorm_ok = False
@@ -252,6 +352,7 @@ def register_hooks():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     for name, hook in (
+        ("maybe_build_fused_qkv_index", _build_joint_qkv),
         ("forward_prepare", _prepare_unpacked),
         ("_aiter_sparse_qknorm_cache", _prepare_packed),
         ("_sparse_qk_index_norm_rope_cache", _prepare_split),

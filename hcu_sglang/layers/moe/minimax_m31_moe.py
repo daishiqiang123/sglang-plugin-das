@@ -1,3 +1,5 @@
+import logging
+import os
 from functools import cache
 from types import FunctionType
 
@@ -77,6 +79,46 @@ def _normal(layer, dispatch):
     return output
 
 
+@cache
+def _announce_g1_persistence():
+    logging.getLogger(__name__).info("MiniMax W4A8 full-BS128 G1 persistent groups=5")
+
+
+def _masked_gemm(gemm, activations, weights, output, counts, expected, persistent):
+    x, scale = activations
+    weight, weight_scale = weights
+    if (
+        os.getenv("M31_ALIGN_MASKED_GEMM") == "1"
+        and x.shape[0] == 16
+        and x.shape[1] in (1024, 2048)
+        and x.shape[2] in (3072, 6144)
+        and output.shape[-1] == 6144
+        and weight.shape == (16, 6144, x.shape[2] // 2)
+        and weight.dtype == torch.int8
+        and weight_scale.dtype == scale.dtype == torch.float32
+        and counts.dtype == torch.int32
+        and counts.numel() == 16
+        and all(t.is_contiguous() for t in (x, weight, counts))
+    ):
+        from m31_w4a8_capacity_128 import run
+
+        # DeepEP expected=33 identifies 128 local Verify tokens with EP8/TopK4.
+        if (
+            persistent == 12
+            and x.shape == (16, 1024, 6144)
+            and expected == 33
+            and os.getenv("M31_ALIGN_G1_PERSISTENT") == "5"
+        ):
+            _announce_g1_persistence()
+            persistent = 5
+        run(
+            x, weight, output, scale.reshape(16, x.shape[1], 1).contiguous(),
+            weight_scale.reshape(16, 6144, 1).contiguous(), counts, 2, persistent,
+        )
+    else:
+        gemm(activations, weights, output, counts, expected)
+
+
 def _low_latency(layer, dispatch):
     from deepgemm import m_grouped_w4a8_gemm_nt_masked_hipc as gemm
 
@@ -86,10 +128,12 @@ def _low_latency(layer, dispatch):
     groups, rows, hidden = x.shape
     expected = min(rows, expected)
     gate_up = x.new_empty((groups, rows, layer.w13_weight_scale.shape[1]), dtype=torch.bfloat16)
-    gemm((x, scale), (layer.w13_weight, layer.w13_weight_scale), gate_up, counts, expected)
+    _masked_gemm(gemm, (x, scale), (layer.w13_weight, layer.w13_weight_scale),
+                 gate_up, counts, expected, 12)
     act = _activate(layer, gate_up, counts)
     output = x.new_empty((groups, rows, hidden), dtype=torch.bfloat16)
-    gemm(act, (layer.w2_weight, layer.w2_weight_scale), output, counts, expected)
+    _masked_gemm(gemm, act, (layer.w2_weight, layer.w2_weight_scale),
+                 output, counts, expected, 5)
     return output
 
 
